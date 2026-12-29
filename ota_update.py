@@ -43,6 +43,32 @@ async def _search_for_esp32(device_name):
     return esp32
 
 
+def _consume_write_result(task):
+    """Retrieve a late result; an accepted OTA reboot can fail the write."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def _send_done_and_wait(client, queue):
+    """Send DONE with response, but let its notification win over reboot."""
+    write = asyncio.create_task(
+        client.write_gatt_char(
+            OTA_CONTROL_UUID, SVR_CHR_OTA_CONTROL_DONE, response=True
+        )
+    )
+    write.add_done_callback(_consume_write_result)
+    reply = asyncio.create_task(queue.get())
+
+    await asyncio.wait((write, reply), return_when=asyncio.FIRST_COMPLETED)
+    if not reply.done():
+        try:
+            write.result()
+        except BaseException:
+            reply.cancel()
+            raise
+    return await reply
+
+
 async def send_ota(device_name: str, firmware_bin: bytes):
     t0 = datetime.datetime.now()
     queue = asyncio.Queue()
@@ -115,15 +141,11 @@ async def send_ota(device_name: str, firmware_bin: bytes):
             # write done OP code to OTA Control
             print("Sending OTA done.")
             print(f"Number of packages sent: {num_packages}")
-            # response=False has to be set, otherwise it hangs here.
-            await client.write_gatt_char(
-                OTA_CONTROL_UUID, SVR_CHR_OTA_CONTROL_DONE, response=False
-            )
-
-            # wait for the response
-            # await asyncio.sleep(1)
+            # The Control characteristic only supports writes with response.
+            # Its DONE notification is authoritative: rebooting can interrupt
+            # the ATT response, so do not await it before reading the reply.
             print("Waiting for confirmation...")
-            if await queue.get() == "ack2":
+            if await _send_done_and_wait(client, queue) == "ack2":
                 print("OTA successful!")
             else:
                 print("OTA failed.")
